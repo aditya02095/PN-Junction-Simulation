@@ -1,0 +1,418 @@
+clearvars; close all; clc;
+
+% Constants
+q     = 1.602e-19;        % C
+kb    = 1.380649e-23;     % J/K
+T     = 300;              % K
+Vt    = kb*T/q;           % eV (thermal voltage)
+eps   = 1.05e-12;         % F/cm (includes silicon eps_r)
+ni    = 1.5e10;           % 1/cm^3 intrinsic
+RNc   = 2.8e19;           
+TAUN0 = 0.1e-6;           % s
+TAUP0 = 0.1e-6;           % s
+mun0  = 1500;             % cm^2/V-s (low-field)
+mup0  = 1000;             % cm^2/V-s
+
+dEc = Vt*log(RNc/ni);
+
+%%  Doping
+Na = 1e16;            % acceptor (p-side) [1/cm^3]
+Nd = 1e17;            % donor (n-side)  [1/cm^3]
+
+%% Built-in and geometric params
+Vbi = Vt*log(Na*Nd/(ni^2));
+W   = sqrt(2*eps*(Na+Nd)*Vbi/(q*Na*Nd));   % cm
+Wn  = W*sqrt(Na/(Na+Nd));
+Wp  = W*sqrt(Nd/(Na+Nd));
+Ldn = sqrt(eps*Vt/(q*Nd));
+Ldp = sqrt(eps*Vt/(q*Na));
+Ldi = sqrt(eps*Vt/(q*ni));
+
+%% Save a small .mat file of input params
+save('input_params.mat','Na','Nd','Vbi','W','Wn','Wp','Ldn','Ldp','Ldi');
+
+%% Set spatial domain based on depletion widths
+x_max = max(Wn, Wp);
+x_max = 20 * x_max;    % extend domain
+
+%% grid size based on Debye lengths
+dx = min(Ldn, Ldp) / 20;
+
+n_max = round(x_max / dx);
+if n_max < 10
+    n_max = 10;
+end
+
+% renormalize dx with Ldi (keeping your original normalization)
+dx = dx / Ldi;
+dx2 = dx * dx;
+
+%% build normalized doping profile (normalized by ni)
+dop = zeros(1, n_max);
+for i = 1:n_max
+    if i <= n_max/2
+        dop(i) = -Na/ni;   % p-side (negative)
+    else
+        dop(i) = Nd/ni;    % n-side (positive)
+    end
+end
+
+%% initial potential (fi) and carrier guesses (ne, nh)
+fi = zeros(1, n_max);
+ne = zeros(1, n_max);
+nh = zeros(1, n_max);
+
+for i = 1:n_max
+    zz = 0.5 * dop(i);
+    if zz > 0
+        xx = zz*(1 + sqrt(1 + 1/(zz*zz)));
+    elseif zz < 0
+        xx = zz*(1 - sqrt(1 + 1/(zz*zz)));
+    else
+        xx = 1;   % neutral intrinsic
+    end
+    fi(i) = log(xx);
+    ne(i) = xx;      % normalized to ni
+    nh(i) = 1/xx;
+end
+
+delta_acc = 1e-5;   % fi convergence tol
+
+%% Preallocate arrays used in loops
+a = zeros(1,n_max); b = zeros(1,n_max); c = zeros(1,n_max); f = zeros(1,n_max);
+alpha = zeros(1,n_max); beta = zeros(1,n_max); v = zeros(1,n_max); delta = zeros(1,n_max);
+
+%% EQUILIBRIUM SOLUTION (nonlinear Poisson)
+% initialize coefficients
+for i = 1:n_max
+    a(i) = 1/dx2;
+    c(i) = 1/dx2;
+    b(i) = -(2/dx2 + exp(fi(i)) + exp(-fi(i)));
+    f(i) = exp(fi(i)) - exp(-fi(i)) - dop(i) - fi(i)*(exp(fi(i))+exp(-fi(i)));
+end
+% boundary (ohmic)
+a(1)=0; c(1)=0; b(1)=1; f(1)=fi(1);
+a(n_max)=0; c(n_max)=0; b(n_max)=1; f(n_max)=fi(n_max);
+
+flag_conv = false;
+k_iter = 0;
+while ~flag_conv
+    k_iter = k_iter + 1;
+    alpha(1) = b(1);
+    for i=2:n_max
+        beta(i) = a(i)/alpha(i-1);
+        alpha(i) = b(i) - beta(i)*c(i-1);
+    end
+    % solve L v = f
+    v(1) = f(1);
+    for i=2:n_max
+        v(i) = f(i) - beta(i)*v(i-1);
+    end
+    % solve U fi = v
+    temp = v(n_max)/alpha(n_max);
+    delta(n_max) = temp - fi(n_max);
+    fi(n_max) = temp;
+    for i=(n_max-1):-1:1
+        temp = (v(i) - c(i)*fi(i+1)) / alpha(i);
+        delta(i) = temp - fi(i);
+        fi(i) = temp;
+    end
+    delta_max = max(abs(delta));
+    if delta_max < delta_acc
+        flag_conv = true;
+    else
+        for i = 2:n_max-1
+            b(i) = -(2/dx2 + exp(fi(i)) + exp(-fi(i)));
+            f(i) = exp(fi(i)) - exp(-fi(i)) - dop(i) - fi(i)*(exp(fi(i)) + exp(-fi(i)));
+        end
+    end
+    if k_iter > 1000
+        warning('Equilibrium Poisson did not converge after 1000 iterations');
+        break;
+    end
+end
+
+% compute equilibrium quantities (scale back to physical units where needed)
+xx1 = zeros(1,n_max);
+xx1(1) = dx*1e4;
+Ec = zeros(1,n_max); ro = zeros(1,n_max); el_field1 = zeros(1,n_max); el_field2 = zeros(1,n_max);
+for i = 2:n_max-1
+    Ec(i) = dEc - Vt*fi(i);
+    ro(i) = -ni*(exp(fi(i)) - exp(-fi(i)) - dop(i));
+    el_field1(i) = -(fi(i+1) - fi(i))*Vt/(dx*Ldi);
+    el_field2(i) = -(fi(i+1) - fi(i-1))*Vt/(2*dx*Ldi);
+    xx1(i) = xx1(i-1) + dx*Ldi*1e4; % micrometers scale for plotting
+end
+Ec(1)=Ec(2); Ec(n_max)=Ec(n_max-1);
+xx1(n_max) = xx1(n_max-1) + dx*Ldi*1e4;
+el_field1(1)=el_field1(2); el_field1(n_max)=el_field1(n_max-1);
+el_field2(1)=el_field2(2); el_field2(n_max)=el_field2(n_max-1);
+nf = exp(fi) * ni;     % equilibrium electron density (1/cm^3)
+pf = exp(-fi) * ni;
+
+% Plot equilibrium: potential, field, densities, charge, band
+figure(1); plot(xx1, Vt*fi,'r','LineWidth',2); xlabel('x [\mum]'); ylabel('Potential [eV]');
+title('Potential vs Position - at Equilibrium');
+
+figure(2); plot(xx1, el_field1,'r','LineWidth',2); hold on; plot(xx1, el_field2,'r','LineWidth',2);
+xlabel('x [\mum]'); ylabel('Electric Field [V/cm]'); title('Field Profile vs Position - at Equilibrium');
+
+figure(3); semilogy(xx1, nf,'g','LineWidth',2); hold on; semilogy(xx1, pf,'r','LineWidth',2);
+xlabel('x [\mum]'); ylabel('Electron & Hole Densities [1/cm^3]'); title('Electron & Hole Densities vs Position - at Equilibrium'); legend('n','p');
+
+figure(4); plot(xx1, q*ro,'r','LineWidth',2); xlabel('x [\mum]'); ylabel('Charge Density [C/cm^3]'); title('Total Charge Density vs Position - eq');
+
+figure(5); plot(xx1, Ec,'r','LineWidth',2); xlabel('x [\mum]'); ylabel('Conduction Band Energy (eV)'); title('Conduction Band - eq');
+
+%% NON-EQUILIBRIUM SOLUTION
+% Mobility field dependence parameters (you had these)
+TL = 300;
+Ntot = Na + Nd;
+VSATN = (2.4e7) / (1 + 0.8*exp(TL/600));
+VSATP = VSATN;
+BETAN = 2.0;
+BETAP = 1.0;
+
+% Initialize arrays used in non-eq loop and preallocate J arrays
+mun = mun0 * ones(1,n_max);
+mup = mup0 * ones(1,n_max);
+Ef = zeros(1,n_max);
+
+% continuity matrix arrays
+an = zeros(1,n_max); bn = zeros(1,n_max); cn = zeros(1,n_max); fn = zeros(1,n_max);
+ap = zeros(1,n_max); bp = zeros(1,n_max); cp = zeros(1,n_max); fp = zeros(1,n_max);
+
+% LU arrays for continuity Poisson solves
+alphan = zeros(1,n_max); betan = zeros(1,n_max); vn = zeros(1,n_max);
+alphap = zeros(1,n_max); betap = zeros(1,n_max); vp = zeros(1,n_max);
+
+% Currents: store for each VA step, across nodes
+% we don't know vindex count upfront reliably because of floating arithmetic,
+% but we can pre-approximate. Let's build Vlist explicitly instead of for VA=...
+dVA = 0.33*Vt;
+Vlist = 0:dVA:0.625;
+nV = length(Vlist);
+
+Jnim1by2 = zeros(nV, n_max);
+Jnip1by2 = zeros(nV, n_max);
+Jpim1by2 = zeros(nV, n_max);
+Jpip1by2 = zeros(nV, n_max);
+Jelec = zeros(nV, n_max);
+Jhole = zeros(nV, n_max);
+Jtotal = zeros(nV, n_max);
+Vplot = Vlist;
+vindex = 0;
+
+% Start VA loop
+for VA = Vlist
+    vindex = vindex + 1;
+    % Apply potential to anode (first node)
+    fi(1) = fi(1) + VA;  % note: if you want to reset for each VA, use fi = fi_eq + VA; here we increment as your original did
+    
+    % Initialize Poisson BC for this bias
+    a(1)=0; c(1)=0; b(1)=1; f(1)=fi(1);
+    a(n_max)=0; c(n_max)=0; b(n_max)=1; f(n_max)=fi(n_max);
+    
+    flag_conv2 = false;
+    k_itern = 0;
+    while ~flag_conv2
+        k_itern = k_itern + 1;
+        % 3.1 Electric field and field-dependent mobility
+        for i = 2:n_max-1
+            Ef(i) = abs(fi(i) - fi(i+1))*Vt/(dx*Ldi);
+        end
+        Ef(1) = Ef(2); Ef(n_max) = Ef(n_max-1);
+        % field-dependent mobilities (Caughey-Thomas like form you used)
+        for i = 1:n_max
+            pdeno = (mup0 * Ef(i) / VSATP)^BETAP;
+            mup(i) = mup0 * ( (1./(1 + pdeno)).^(1/BETAP) );
+            ndeno = (mun0 * Ef(i) / VSATN)^BETAN;
+            mun(i) = mun0 * ( (1./(1 + ndeno)).^(1/BETAN) );
+        end
+        mup(1)=mup(2); mup(n_max)=mup(n_max-1);
+        mun(1)=mun(2); mun(n_max)=mun(n_max-1);
+        
+        % 3.2 Continuity equation coefficients and forcing functions
+        % boundaries (ohmic)
+        an(1)=0; bn(1)=1; cn(1)=0; fn(1)=ne(1);
+        ap(1)=0; bp(1)=1; cp(1)=0; fp(1)=nh(1);
+        an(n_max)=0; bn(n_max)=1; cn(n_max)=0; fn(n_max)=ne(n_max);
+        ap(n_max)=0; bp(n_max)=1; cp(n_max)=0; fp(n_max)=nh(n_max);
+        
+        for i = 2:n_max-1
+            munim1by2 = (mun(i-1) + mun(i))/2;
+            munip1by2 = (mun(i) + mun(i+1))/2;
+            mupim1by2 = (mup(i-1) + mup(i))/2;
+            mupip1by2 = (mup(i) + mup(i+1))/2;
+            
+            % HOLE coefficients
+            cp(i) = mupip1by2 * BER(fi(i) - fi(i+1));
+            ap(i) = mupim1by2 * BER(fi(i) - fi(i-1));
+            bp(i) = -( mupim1by2 * BER(fi(i-1) - fi(i)) + mupip1by2 * BER(fi(i+1) - fi(i)) );
+            
+            % ELECTRON coefficients (bn = central coef)
+            cn(i) = munip1by2 * BER(fi(i+1) - fi(i));
+            an(i) = munim1by2 * BER(fi(i-1) - fi(i));
+            bn(i) = -( munim1by2 * BER(fi(i) - fi(i-1)) + munip1by2 * BER(fi(i) - fi(i+1)) );
+            
+            % Forcing functions: using ne, nh (normalized to ni)
+            fn(i) = (Ldi*Ldi*dx2/Vt) * ( nh(i)*ne(i) - 1 ) ./ ( TAUP0*(ne(i) + 1 ) + TAUN0*(nh(i) + 1 ) );
+            fp(i) = fn(i); % same expression
+        end
+        
+        % (C) Solve electron continuity: tridiagonal LU (Thomas-like)
+        alphan(1) = bn(1);
+        for i = 2:n_max
+            betan(i) = an(i)/alphan(i-1);
+            alphan(i) = bn(i) - betan(i)*cn(i-1);
+        end
+        vn(1) = fn(1);
+        for i = 2:n_max
+            vn(i) = fn(i) - betan(i)*vn(i-1);
+        end
+        tempn = vn(n_max)/alphan(n_max);
+        ne(n_max) = tempn;
+        for i = (n_max-1):-1:1
+            tempn = (vn(i) - cn(i)*ne(i+1)) / alphan(i);
+            ne(i) = tempn;
+        end
+        
+        % (D) Solve hole continuity
+        alphap(1) = bp(1);
+        for i = 2:n_max
+            betap(i) = ap(i)/alphap(i-1);
+            alphap(i) = bp(i) - betap(i)*cp(i-1);
+        end
+        vp(1) = fp(1);
+        for i = 2:n_max
+            vp(i) = fp(i) - betap(i)*vp(i-1);
+        end
+        tempp = vp(n_max)/alphap(n_max);
+        nh(n_max) = tempp;
+        for i = (n_max-1):-1:1
+            tempp = (vp(i) - cp(i)*nh(i+1)) / alphap(i);
+            nh(i) = tempp;
+        end
+        
+        % 3.3 Recompute Poisson's RHS and solve for fi
+        for i = 2:n_max-1
+            b(i) = -(2/dx2 + ne(i) + nh(i));
+            f(i) = ne(i) - nh(i) - dop(i) - (fi(i)*(ne(i) + nh(i)));
+        end
+        % Solve Poisson (tridiagonal)
+        alpha(1) = b(1);
+        for i = 2:n_max
+            beta(i) = a(i)/alpha(i-1);
+            alpha(i) = b(i) - beta(i)*c(i-1);
+        end
+        v(1) = f(1);
+        for i = 2:n_max
+            v(i) = f(i) - beta(i)*v(i-1);
+        end
+        temp = v(n_max)/alpha(n_max);
+        delta(n_max) = temp - fi(n_max);
+        fi(n_max) = temp;
+        for i = (n_max-1):-1:1
+            temp = (v(i) - c(i)*fi(i+1)) / alpha(i);
+            delta(i) = temp - fi(i);
+            fi(i) = temp;
+        end
+        delta_max = max(abs(delta));
+        if delta_max < delta_acc
+            flag_conv2 = true;
+        end
+        if k_itern > 2000
+            warning('Non-equilibrium Poisson did not converge after 2000 iterations for VA=%.4f V', VA);
+            break;
+        end
+    end % end Poisson loop for this VA
+    
+    % Calculate currents (use Bernoulli formula)
+    for i = 2:n_max-1
+        Jnim1by2(vindex,i) = (q*mun(i)*Vt/(dx*Ldi)) * ni * ...
+            ( ne(i)*BER(fi(i)-fi(i-1)) - ne(i-1)*BER(fi(i-1)-fi(i)) );
+        Jnip1by2(vindex,i) = (q*mun(i)*Vt/(dx*Ldi)) * ni * ...
+            ( ne(i+1)*BER(fi(i+1)-fi(i)) - ne(i)*BER(fi(i)-fi(i+1)) );
+        Jelec(vindex,i) = 0.5*(Jnip1by2(vindex,i) + Jnim1by2(vindex,i));
+        
+        Jpim1by2(vindex,i) = (q*mup(i)*Vt/(dx*Ldi)) * ni * ...
+            ( nh(i)*BER(fi(i-1)-fi(i)) - nh(i-1)*BER(fi(i)-fi(i-1)) );
+        Jpip1by2(vindex,i) = (q*mup(i)*Vt/(dx*Ldi)) * ni * ...
+            ( nh(i+1)*BER(fi(i+1)-fi(i)) - nh(i)*BER(fi(i+1)-fi(i)) );
+        Jhole(vindex,i) = 0.5*(Jpip1by2(vindex,i) + Jpim1by2(vindex,i));
+        
+        Jtotal(vindex,i) = Jelec(vindex,i) + Jhole(vindex,i);
+    end
+    % mirror boundaries for currents
+    Jtotal(vindex,1) = Jtotal(vindex,2);
+    Jtotal(vindex,n_max) = Jtotal(vindex,n_max-1);
+    Jelec(vindex,1) = Jelec(vindex,2); Jelec(vindex,n_max) = Jelec(vindex,n_max-1);
+    Jhole(vindex,1) = Jhole(vindex,2); Jhole(vindex,n_max) = Jhole(vindex,n_max-1);
+    
+end % end VA loop
+
+%% Post-process & plots (use midpoint current for IV)
+midNode = round(n_max/2);
+
+% energy bands and quasi-Fermi levels for last bias point
+% compute Ei, Efn, Efp using last computed fi, ne, nh
+for i = 1:n_max
+    Ec(i) = dEc - Vt*fi(i);
+    Ei(i) = Ec(i) - 0.56; % assume Eg/2 offset; your code used 0.56
+    Efn(i) = Ei(i) + Vt*log(ne(i));    % ne normalized to ni -> ne*ni/ni => ok
+    Efp(i) = Ei(i) - Vt*log(nh(i));
+end
+Ev = Ec - 1.12;
+
+figure(14);
+plot(xx1, Ec,'black','LineWidth',2.5); hold on;
+plot(xx1, Ev,'black','LineWidth',2.5); hold on;
+plot(xx1, Ei,'--black','LineWidth',2.5); hold on;
+plot(xx1, Efn,'r','LineWidth',2.5); hold on;
+plot(xx1, Efp,'b','LineWidth',2.5);
+xlabel('x [\mum]'); ylabel('Energy [eV]');
+title(sprintf('Quasi Fermi Levels vs Position - at Applied Bias (%.3f V)', Vlist(end)));
+legend('E_c','E_v','E_i','E_{fn}','E_{fp}');
+axis([0 xx1(end) -1 1]);
+
+figure(6); plot(xx1, Ec,'b','LineWidth',2); xlabel('x [\mum]'); ylabel('E_c [eV]'); title('Conduction Band');
+
+figure(7); plot(xx1, Vt*fi,'b','LineWidth',2); xlabel('x [\mum]'); ylabel('Potential [eV]'); title('Potential at last bias');
+
+figure(8); plot(xx1, el_field1,'b','LineWidth',2); hold on; plot(xx1, el_field2,'b','LineWidth',2);
+xlabel('x [\mum]'); ylabel('Electric Field [V/cm]'); title('Field Profile - last bias');
+
+figure(9); semilogy(xx1, ne*ni,'g','LineWidth',2); hold on; semilogy(xx1, nh*ni,'b','LineWidth',2);
+xlabel('x [\mum]'); ylabel('Carrier densities [1/cm^3]'); title('n & p at last bias'); legend('n','p');
+
+% IV plots: use midpoint node current (representative)
+figure(11);
+plot(Vplot, Jtotal(:,midNode),'r','LineWidth',2); hold on;
+plot(Vplot, Jhole(:,midNode),'g','LineWidth',2); hold on;
+plot(Vplot, Jelec(:,midNode),'b','LineWidth',2);
+xlabel('VA [V]'); ylabel('Current density [A/cm^2]'); title('I-V'); legend('J_{total}','J_{hole}','J_{elec}');
+
+figure(13);
+plot(xx1, Jtotal(end,:),'b','LineWidth',2);
+xlabel('x [\mum]'); ylabel('J_{total} [A/cm^2]'); title(sprintf('J_{total} across device at VA = %.3f V', Vlist(end)));
+axis([0 xx1(end) min(Jtotal(end,:)) max(Jtotal(end,:))]);
+
+%% Save final results to .mat files
+save('cond_band.mat','xx1','Ec');
+save('tot_charge.mat','xx1','ro');
+save('el_field.mat','xx1','el_field1','el_field2');
+save('np_data.mat','xx1','nf','pf');
+save('pot_1.mat','fi');
+
+%% 
+% Bernoulli function (numerically stable)
+function b = BER(x)
+    % B(x) = x/(exp(x)-1) ; stable near x=0 via Taylor expansion
+    b = zeros(size(x));
+    small = abs(x) < 1e-8;
+    % safe compute for non-small
+    b(~small) = x(~small) ./ (exp(x(~small)) - 1);
+    xx = x(small);
+    % series: 1 - x/2 + x^2/12 - x^4/720 ...
+    b(small) = 1 - xx/2 + (xx.^2)/12 - (xx.^4)/720;
+end
